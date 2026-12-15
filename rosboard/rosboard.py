@@ -111,8 +111,12 @@ class ROSBoardNode(object):
                     "google_auth_enabled": self.google_auth_enabled
                 }),
                 (r"/login.html", LoginPageHandler),
-                (r"/admin.html", AdminPageHandler),
-                (r"/admin", AdminHandler),
+                (r"/admin.html", AdminPageHandler, {
+                    "google_auth_enabled": self.google_auth_enabled
+                }),
+                (r"/admin", AdminHandler, {
+                    "google_auth_enabled": self.google_auth_enabled
+                }),
                 (r"/auth/start", AuthStartHandler),
                 (r"/auth/poll", AuthPollHandler),
                 (r"/me", MeHandler, {
