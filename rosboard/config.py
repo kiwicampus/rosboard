@@ -31,7 +31,12 @@ GOOGLE_CLIENT_ID = os.environ.get("ROSBOARD_GOOGLE_CLIENT_ID")
 GOOGLE_CLIENT_SECRET = os.environ.get("ROSBOARD_GOOGLE_CLIENT_SECRET")
 
 # Cookie Configuration
-COOKIE_SECRET = os.environ.get("ROSBOARD_COOKIE_SECRET", "rosboard_default_secret_change_in_production")
+DEFAULT_COOKIE_SECRET = "rosboard_default_secret_change_in_production"
+COOKIE_SECRET = os.environ.get("ROSBOARD_COOKIE_SECRET", DEFAULT_COOKIE_SECRET)
+
+# Auth can only be enforced with OAuth credentials and a private secret: the
+# public default secret would let anyone forge session cookies and JWTs
+AUTH_CONFIGURED = bool(GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET) and COOKIE_SECRET != DEFAULT_COOKIE_SECRET
 
 # Domain Whitelist Configuration
 ALLOWED_EMAIL_DOMAINS = os.environ.get("ROSBOARD_ALLOWED_EMAIL_DOMAINS", "").split(",")
@@ -52,24 +57,18 @@ def is_email_domain_allowed(email):
 
 def validate_config(google_auth_enabled, allow_external_clients):
     """Validate that required configuration is present"""
-    auth_enabled = True
-    
-    if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET or not google_auth_enabled:
-        if not google_auth_enabled:
-            logger.info("Google OAuth authentication is disabled on WebUI. Also any WS client can connect to ROSboard.")
-        else:
-            logger.warning("GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET environment variable not set, need to set for Google OAuth authentication")
-            logger.warning("Authentication will be disabled - ROSboard main page will run without security")
-        auth_enabled = False
+    if not google_auth_enabled:
+        logger.warning("Google OAuth authentication is disabled. Any client can read and publish ROS topics.")
+    elif not AUTH_CONFIGURED:
+        logger.error(
+            "Google OAuth authentication is enabled but ROSBOARD_GOOGLE_CLIENT_ID, ROSBOARD_GOOGLE_CLIENT_SECRET "
+            "or ROSBOARD_COOKIE_SECRET is not set. Rejecting every client."
+        )
     else:
-        if COOKIE_SECRET == "rosboard_default_secret_change_in_production":
-            logger.warning("Using default COOKIE_SECRET. Set COOKIE_SECRET environment variable for production")
-    
-    if auth_enabled:
         logger.info("Google OAuth authentication is enabled on WebUI. Any WS client will require to login with a Google account if accessing from WebUI")
         if ALLOWED_EMAIL_DOMAINS:
             logger.info(f"Only users with email from the following domains can connect to ROSboard: {', '.join(ALLOWED_EMAIL_DOMAINS)}")
         if allow_external_clients:
-            logger.info("Allowing external WS clients to connect to ROSboard (standalone Foxglove connections, other ROSboard client libs, etc)")
+            logger.info("Allowing unauthenticated external WS clients to connect read-only (no publishing)")
     
-    return auth_enabled 
+    return google_auth_enabled and AUTH_CONFIGURED

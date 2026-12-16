@@ -30,7 +30,7 @@ from rosboard.ros_init import rospy
 
 # Config stuff for auth
 from rosboard.config import GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, DEVICE_CODE_URL, TOKEN_URL
-from rosboard.config import is_email_domain_allowed, COOKIE_SECRET
+from rosboard.config import is_email_domain_allowed, COOKIE_SECRET, AUTH_CONFIGURED
 
 from . import __version__
 
@@ -175,7 +175,7 @@ class AuthPollHandler(tornado.web.RequestHandler):
         token_payload = {
             "email": result["email"],
             "sub": result["sub"],
-            "exp": time.time() + (60 * 60 * 24 * 7),  # 7 days expiration
+            "exp": time.time() + (60 * 60 * 24),  # expire after a day
             "iat": time.time()
         }
         
@@ -185,7 +185,7 @@ class AuthPollHandler(tornado.web.RequestHandler):
         self.set_secure_cookie(
             "session",
             json.dumps({"email": result["email"], "sub": result["sub"]}),
-            expires_days=60,
+            expires_days=1,
             httponly=True,
             samesite="Lax",
             secure=True  # serve over HTTPS
@@ -208,7 +208,7 @@ class MeHandler(tornado.web.RequestHandler):
             self.finish(json.dumps({"authenticated": True, "email": user.get("email"), "sub": user.get("sub")}))
         else:
             # Check if authentication is enabled
-            if GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET and self.google_auth_enabled:
+            if self.google_auth_enabled:
                 self.finish(json.dumps({"authenticated": False, "auth_required": True}))
             else:
                 self.finish(json.dumps({"authenticated": False, "auth_required": False}))
@@ -221,7 +221,30 @@ class LogoutHandler(tornado.web.RequestHandler):
         self.set_header("Content-Type", "application/json")
         self.finish(json.dumps({"ok": True}))
 
-class AdminHandler(tornado.web.RequestHandler):
+class AuthenticatedHandler(tornado.web.RequestHandler):
+    """Base handler that requires authentication (if enabled)"""
+    
+    def initialize(self, google_auth_enabled):
+        self.google_auth_enabled = google_auth_enabled
+
+    def prepare(self):
+        if not self.google_auth_enabled:
+            # Authentication explicitly disabled, allow access
+            return
+
+        if not AUTH_CONFIGURED:
+            # Fail closed: auth requested but cannot be enforced
+            self.send_error(503)
+            return
+
+        user = current_user_from_cookie(self)
+        if not user or not is_email_domain_allowed(user.get("email")):
+            # Redirect to login page instead of returning JSON error
+            self.redirect('/login.html')
+            return
+        self.current_user = user
+
+class AdminHandler(AuthenticatedHandler):
     """Admin endpoint to monitor WebSocket connections"""
     
     def get(self):
@@ -238,7 +261,7 @@ class AdminHandler(tornado.web.RequestHandler):
         self.set_header("Content-Type", "application/json")
         self.finish(json.dumps(stats, indent=2))
 
-class AdminPageHandler(tornado.web.RequestHandler):
+class AdminPageHandler(AuthenticatedHandler):
     """Handler for the admin page"""
     
     def get(self):
@@ -267,26 +290,6 @@ class LoginPageHandler(tornado.web.RequestHandler):
         except FileNotFoundError:
             self.set_status(404)
             self.write("Login page not found")
-
-class AuthenticatedHandler(tornado.web.RequestHandler):
-    """Base handler that requires authentication (if enabled)"""
-    
-    def initialize(self, google_auth_enabled):
-        self.google_auth_enabled = google_auth_enabled
-
-    def prepare(self):
-        # Check if authentication is enabled        
-        if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET or not self.google_auth_enabled:
-            # Authentication disabled, allow access
-            return
-            
-        user = current_user_from_cookie(self)
-        if not user:
-            # Redirect to login page instead of returning JSON error
-            self.redirect('/login.html')
-            return
-        self.current_user = user
-
 
 class MainPageHandler(AuthenticatedHandler):
     """Handler for the main page - requires authentication"""
@@ -369,8 +372,15 @@ class ROSBoardSocketHandler(tornado.websocket.WebSocketHandler):
         return {}
 
     def handle_auth(self):
-        # Check authentication before allowing WebSocket connection (if enabled)        
-        if GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET and self.google_auth_enabled:
+        # Unauthenticated sockets may only read; cleared once a user is verified
+        self.read_only = True
+
+        # Check authentication before allowing WebSocket connection (if enabled)
+        if self.google_auth_enabled:
+            if not AUTH_CONFIGURED:
+                # Fail closed: auth requested but cannot be enforced
+                self.close(1011, "Authentication misconfigured")
+                return False
             # Check if this is a Foxglove connection with a token
             if self._is_foxglove_connection():
                 # Extract token from query parameters
@@ -411,7 +421,16 @@ class ROSBoardSocketHandler(tornado.websocket.WebSocketHandler):
             self.user = {"email": "anonymous", "sub": "anonymous"}
             self.auth_method = "disabled"
             self.client_type = "rosboard" if not self._is_foxglove_connection() else "foxglove"
-        
+            self.read_only = False
+            return True
+
+        if self.auth_method in ("cookie", "token"):
+            # Tokens and cookies outlive changes to the allowed domains list
+            if not is_email_domain_allowed(self.user.get("email")):
+                self.close(1008, "Email domain not allowed")
+                return False
+            self.read_only = False
+
         return True
 
     def _is_foxglove_connection(self):
@@ -714,6 +733,11 @@ class ROSBoardSocketHandler(tornado.websocket.WebSocketHandler):
         # make sure the received argv is a list and the first element is a string and indicates the type of command
         if type(argv) is not list or len(argv) < 1 or type(argv[0]) is not str:
             print("error: bad: %s" % message)
+            return
+
+        # Unauthenticated clients may not publish to the robot
+        elif argv[0] in (ROSBoardSocketHandler.MSG_MSG, ROSBoardSocketHandler.MSG_UNPUB) and self.read_only:
+            rospy.logwarn(f"Rejected publish from read-only socket {self.id}")
             return
 
         # if we got a pong for our own ping, compute latency and clock difference
