@@ -175,7 +175,7 @@ class AuthPollHandler(tornado.web.RequestHandler):
         token_payload = {
             "email": result["email"],
             "sub": result["sub"],
-            "exp": time.time() + (60 * 60 * 24 * 7),  # 7 days expiration
+            "exp": time.time() + (60 * 60 * 24),  # expire after a day
             "iat": time.time()
         }
         
@@ -185,7 +185,7 @@ class AuthPollHandler(tornado.web.RequestHandler):
         self.set_secure_cookie(
             "session",
             json.dumps({"email": result["email"], "sub": result["sub"]}),
-            expires_days=60,
+            expires_days=1,
             httponly=True,
             samesite="Lax",
             secure=True  # serve over HTTPS
